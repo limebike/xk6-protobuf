@@ -3,6 +3,7 @@ package protobuf
 import (
 	"context"
 	"log"
+	"path/filepath"
 
 	"github.com/bufbuild/protocompile"
 	"google.golang.org/protobuf/encoding/protojson"
@@ -23,9 +24,41 @@ type ProtoFile struct {
 	messageDesc protoreflect.MessageDescriptor
 }
 
-func (p *Protobuf) Load(protoFilePath, lookupType string) ProtoFile {
+func (p *Protobuf) Load(protoFilePath, lookupType string, importPaths ...string) ProtoFile {
+	// Default import paths if none provided
+	if len(importPaths) == 0 {
+		protoDir := filepath.Dir(protoFilePath)
+		absProtoDir, err := filepath.Abs(protoDir)
+		if err != nil {
+			absProtoDir = protoDir
+		}
+		importPaths = []string{absProtoDir}
+	} else {
+		// Convert all provided import paths to absolute paths
+		absImportPaths := make([]string, len(importPaths))
+		for i, path := range importPaths {
+			absPath, err := filepath.Abs(path)
+			if err != nil {
+				absPath = path
+			}
+			absImportPaths[i] = absPath
+		}
+		importPaths = absImportPaths
+	}
+
 	compiler := protocompile.Compiler{
-		Resolver: &protocompile.SourceResolver{},
+		Resolver: &protocompile.SourceResolver{
+			ImportPaths: importPaths,
+		},
+	}
+
+	// Make proto file path relative to import path for protocompile
+	absProtoFile, err := filepath.Abs(protoFilePath)
+	if err == nil {
+		relPath, err := filepath.Rel(importPaths[0], absProtoFile)
+		if err == nil {
+			protoFilePath = relPath
+		}
 	}
 
 	files, err := compiler.Compile(context.Background(), protoFilePath)
@@ -39,10 +72,24 @@ func (p *Protobuf) Load(protoFilePath, lookupType string) ProtoFile {
 		log.Fatal("Zero files were parsed")
 	}
 
-	return ProtoFile{files[0].Messages().ByName(protoreflect.Name(lookupType))}
+	// Extract simple name from fully qualified name (e.g., "iot.test_messages.Ping" -> "Ping")
+	simpleName := lookupType
+	for i := len(lookupType) - 1; i >= 0; i-- {
+		if lookupType[i] == '.' {
+			simpleName = lookupType[i+1:]
+			break
+		}
+	}
+
+	messageDesc := files[0].Messages().ByName(protoreflect.Name(simpleName))
+	if messageDesc == nil {
+		log.Fatalf("Message type %s not found", lookupType)
+	}
+
+	return ProtoFile{messageDesc}
 }
 
-func (p *ProtoFile) Encode(data string) []byte {
+func (p *ProtoFile) Encode(data string) string {
 	dynamicMessage := dynamicpb.NewMessage(p.messageDesc)
 
 	err := protojson.Unmarshal([]byte(data), dynamicMessage)
@@ -56,7 +103,7 @@ func (p *ProtoFile) Encode(data string) []byte {
 		log.Fatal(err)
 	}
 
-	return encodedBytes
+	return string(encodedBytes)
 }
 
 func (p *ProtoFile) Decode(decodedBytes []byte) string {
